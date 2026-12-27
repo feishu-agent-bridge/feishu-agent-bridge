@@ -1,6 +1,6 @@
 # feishu-agent-bridge
 
-把飞书接到跑在云端的 AI 智能体上。
+把飞书接到跑在云端的 AI 智能体上。**零成本**：免费服务器 + 飞书自建应用 + 本桥。
 
 ## 为什么需要桥
 
@@ -11,7 +11,7 @@
 飞书官方只要求服务器能访问公网，不限地区）：
 
 ```
-飞书 App ──长连接──> 桥（你的服务器）──HTTPS──> 云端智能体轮询/探活收取
+飞书 App ──长连接──> 桥（免费服务器）──HTTPS──> 云端智能体探活收取
                         ^                            │
                         └────────── 回复 ────────────┘
 ```
@@ -21,7 +21,26 @@
 - `/health` 公开探活只返回最新消息编号，智能体侧可用事件钩子每 15 秒轻量探活，
   有新消息才唤醒处理，接近秒回且零消息时零消耗
 
-## 飞书后台配置（五件事缺一不可）
+---
+
+## 第一步：申请免费服务器（Altare）
+
+[Altare](https://altare.gg) 免费档：4 GiB 内存、125% CPU、15 GiB 硬盘、1 台服务器，
+不绑卡、不用实名、不休眠、无到期日。靠每日签到攒 bolts 积分扩容。
+
+1. 打开 [console.altare.gg](https://console.altare.gg)，用邮箱或 Google 注册登录
+2. 手机验证（开机器前必须）：控制台提示绑手机时，按页面指引装 Altare app
+   （不在 Google Play 上架，下载入口只在验证页里），登录后点 Link this phone
+3. 创建应用：选 Sandbox、Ubuntu 24.04、免费区域（热门区域常无节点，
+   创建失败就换区域重试；美国达拉斯、洛杉矶、波特兰、费城，欧洲阿姆斯特丹、布拉格，
+   亚太新加坡都是免费区）
+4. SSH 登录方式选密钥：本地生成 `ssh-keygen -t ed25519`，把公钥粘进创建页
+5. 启动前会要求关联 Discord 账户（送 50 bolts 并开启每日奖励），关联后点启动
+
+> 注意：Altare 条款一人一号，禁止小号重复领免费资源、公开代理、挖矿，违规封号。
+> 每日签到奖励必须手动领，脚本/bot 自动刷会被封。
+
+## 第二步：飞书后台配置（五件事缺一不可）
 
 在 [飞书开放平台](https://open.feishu.cn/app) 创建企业自建应用后：
 
@@ -31,25 +50,59 @@
 4. 添加事件：`im.message.receive_v1`（接收消息）
 5. 版本管理：创建版本并**发布**（草稿状态长连接建不起来，改配置后要重新发布）
 
-注意：这些不是默认开通的，必须手动配。
+注意：这些不是默认开通的，必须手动配。记下 App ID 和 App Secret，
+Secret 只出现一次，**不要截图、不要发聊天**，泄露立即重置。
 
-## 部署
+## 第三步：在服务器上部署桥
+
+SSH 登录服务器后：
 
 ```bash
-pip install lark-oapi
-cp .env.example .env   # 填 FEISHU_APP_ID / FEISHU_APP_SECRET / BRIDGE_TOKEN
+mkdir -p ~/feishu-bridge && cd ~/feishu-bridge
+# 把本仓库的 feishu_bridge.py、run.sh、.env.example 放进来
+python3 -m venv venv
+./venv/bin/pip install lark-oapi
+cp .env.example .env
 chmod 600 .env
-python3 feishu_bridge.py
 ```
 
-`BRIDGE_TOKEN` 自己生成一串随机字符（如 `openssl rand -hex 24`），
-智能体侧调用接口时带上。给桥配一个 HTTPS 域名（反向代理或云厂商端口映射均可）。
+编辑 `.env`：
 
-无 systemd 的沙盒环境可用监督脚本保活，见 `run.sh`。
-注意：监督脚本启动时一次性导出 `.env`，改 `.env` 后必须重启监督进程本身，
-只杀桥进程新配置不生效。
+```
+FEISHU_APP_ID=cli_xxxxxxxxxxxx
+FEISHU_APP_SECRET=你的Secret
+BRIDGE_TOKEN=自己生成一串随机字符（openssl rand -hex 24）
+BRIDGE_PORT=30827
+BRIDGE_BIND=0.0.0.0
+OWNER_OPEN_ID=（可选，填了只认你本人）
+```
 
-## 接口
+启动（监督脚本保活，崩溃自动拉起）：
+
+```bash
+setsid nohup bash run.sh >> supervisor.out 2>&1 < /dev/null &
+sleep 8
+curl http://127.0.0.1:30827/health
+# 期望返回 {"status": "ok", "latest": 0}
+```
+
+## 第四步：给桥配固定 HTTPS 地址
+
+智能体在云端，需要一个公网 HTTPS 地址访问桥。Altare 自带：
+
+1. 控制台 → 你的应用 → Network → 添加端口（额外端口 11.25 bolts，
+   每日签到约 13~20 bolts，攒一天就够）
+2. 给端口加 HTTPS 域名，形如 `你的名字.go.altare.global`，指向桥端口
+3. **重启整机**让端口映射生效（官方要求），重启后桥不会自启，
+   重新执行第三步的启动命令
+
+验证：浏览器打开 `https://你的域名/health`，返回 `{"status":"ok","latest":0}` 即通。
+
+> 桥前面有 Cloudflare，程序化请求可能被 1010 拦截，客户端带浏览器 User-Agent 可绕过。
+
+## 第五步：智能体侧收取与回复
+
+接口：
 
 | 接口 | 鉴权 | 说明 |
 |---|---|---|
@@ -58,7 +111,19 @@ python3 feishu_bridge.py
 | `POST /reply` | token | `{"message_id":"...","text":"..."}` 回复某条；或 `{"open_id":"...","text":"..."}` 主动发 |
 
 鉴权头二选一：`X-Bridge-Token: <token>` 或 `Authorization: Bearer <token>`。
-若桥前面有 Cloudflare，程序化请求可能被 1010 拦截，客户端带浏览器 User-Agent 可绕过。
+
+推荐收取方式（接近秒回）：智能体侧用事件钩子每 15 秒探活 `/health` 的 `latest`，
+编号变化才唤醒智能体取 `/inbox` 处理并 `/reply` 回复。没消息时零消耗。
+没有钩子机制的智能体可退而用定时轮询（1~2 分钟一次）。
+
+Muse 用户：`SKILL.md` 是现成的操作手册，装上即可。
+
+## 部署完成应该是什么样子
+
+1. 飞书里搜你的机器人，发一句「你好」
+2. 服务器上 `tail bridge.log` 出现 `recv id=1 chat=p2p type=text`
+3. `curl https://你的域名/health` 返回 latest 变为 1
+4. 智能体取到消息并回复，飞书里收到回复 —— 闭环完成
 
 ## 实测踩坑
 
@@ -67,14 +132,15 @@ python3 feishu_bridge.py
 - 长连接日志级别 WARNING 时连接成功也不出声，排查时临时改 DEBUG，
   但 DEBUG 会把 wss 的 access_key/ticket 写进日志，查完改回。
 - 桥重启后消息编号从 1 重新计数，智能体侧判断新消息要结合时间戳。
-- 只认主人：`.env` 里设 `OWNER_OPEN_ID` 后，其他人发的消息直接忽略。
+- 沙盒无 systemd，整机停机/重启后桥不自启，需要重新拉起监督脚本。
+- 监督脚本启动时一次性导出 `.env`，改 `.env` 后必须重启监督进程本身，
+  只杀桥进程新配置不生效。
+- Altare 免费服务器偶发平台侧停机（与空闲暂停设置无关），
+  探活失败时先去控制台看应用状态，停了就启动再拉桥。
 
 ## 安全
 
 - App Secret、桥 token 只放 `.env`（权限 600），永不进代码、日志、聊天和截图
 - 泄露过的 Secret/token 立即在飞书后台重置 / 重新生成
 - `/health` 只暴露消息编号，不暴露内容
-
-## 智能体侧 skill
-
-`SKILL.md` 是给 Muse 的操作手册，可按需改给其他智能体。
+- `OWNER_OPEN_ID` 填上后只认主人，其他人消息忽略
