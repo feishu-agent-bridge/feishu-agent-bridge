@@ -1,0 +1,4 @@
+.env
+inbox.jsonl
+*.log
+__pycache__/
