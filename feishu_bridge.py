@@ -10,7 +10,8 @@
 
 凭证只从环境变量或同目录 .env 读，绝不写进代码或日志。
 """
-import json, os, threading, time
+import hmac, json, os, threading, time
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -38,6 +39,7 @@ PORT = int(ENV.get("BRIDGE_PORT", "8765"))
 BIND = ENV.get("BRIDGE_BIND", "0.0.0.0")
 # 可选：只认某个用户的 open_id，其他人发的消息忽略
 OWNER_OPEN_ID = ENV.get("OWNER_OPEN_ID", "")
+INBOX_MAX_BYTES = int(ENV.get("INBOX_MAX_BYTES", str(5 * 1024 * 1024)))
 assert APP_ID and APP_SECRET and BRIDGE_TOKEN, ".env 缺 FEISHU_APP_ID / FEISHU_APP_SECRET / BRIDGE_TOKEN"
 
 import lark_oapi as lark
@@ -49,17 +51,36 @@ from lark_oapi.api.im.v1 import (
 client = lark.Client.builder().app_id(APP_ID).app_secret(APP_SECRET).build()
 lock = threading.Lock()
 _counter = 0
-_seen = set()
+_seen = OrderedDict()  # message_id -> None, capped to bound memory
+_latest_ts = 0
 
 
 def log(msg):
     print("[%s] %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()), msg), flush=True)
 
 
+def _restore_state():
+    """重启后从 inbox.jsonl 恢复计数/去重/最新时间，避免编号从 0 重来。"""
+    global _counter, _latest_ts
+    if not INBOX.exists():
+        return
+    for line in INBOX.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            r = json.loads(line)
+        except Exception:
+            continue
+        _counter = max(_counter, int(r.get("id", 0) or 0))
+        _latest_ts = max(_latest_ts, int(r.get("ts", 0) or 0))
+        if r.get("message_id"):
+            _seen[r["message_id"]] = None
+    while len(_seen) > 10000:
+        _seen.popitem(last=False)
+
+
 def on_message(data):
     """lark SDK 回调入参是对象不是 JSON 字符串，必须先 marshal 再 loads，
     直接 json.loads(data) 会抛 TypeError，消息被静默丢掉（实测踩坑）。"""
-    global _counter
+    global _counter, _latest_ts
     try:
         ev = json.loads(data) if isinstance(data, str) else json.loads(lark.JSON.marshal(data))
     except Exception as e:
@@ -76,7 +97,9 @@ def on_message(data):
     with lock:
         if message_id in _seen:
             return
-        _seen.add(message_id)
+        _seen[message_id] = None
+        while len(_seen) > 10000:
+            _seen.popitem(last=False)
         _counter += 1
         seq = _counter
     mtype = msg.get("message_type", "")
@@ -97,20 +120,31 @@ def on_message(data):
         "ts": int(time.time()),
         "replied": False,
     }
+    _latest_ts = rec["ts"]
+    line = json.dumps(rec, ensure_ascii=False) + "\n"
     with lock:
+        # 简单轮转：超过上限把旧文件挪成 .1（只保留一份），避免无限增长
+        if INBOX.exists() and INBOX.stat().st_size + len(line.encode()) > INBOX_MAX_BYTES:
+            INBOX.replace(BASE / "inbox.jsonl.1")
         with INBOX.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.write(line)
     log("recv id=%d chat=%s type=%s" % (seq, rec["chat_type"], mtype))
 
 
 def read_inbox(after=0):
     rows = []
     if INBOX.exists():
-        for line in INBOX.read_text(encoding="utf-8").splitlines():
-            if line.strip():
+        for line in INBOX.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
                 r = json.loads(line)
-                if r.get("id", 0) > after:
-                    rows.append(r)
+            except Exception:
+                # 可能读到正在追加的半截行，跳过坏行而不是整个接口 500
+                log("skip bad inbox line")
+                continue
+            if r.get("id", 0) > after:
+                rows.append(r)
     return rows
 
 
@@ -141,9 +175,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _auth_ok(self):
-        if self.headers.get("X-Bridge-Token", "") == BRIDGE_TOKEN:
+        if hmac.compare_digest(self.headers.get("X-Bridge-Token", ""), BRIDGE_TOKEN):
             return True
-        return self.headers.get("Authorization", "") == "Bearer " + BRIDGE_TOKEN
+        return hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + BRIDGE_TOKEN)
 
     def _json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
@@ -157,7 +191,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/health":
             # 公开探活：只暴露最新消息编号，不暴露内容
-            self._json(200, {"status": "ok", "latest": _counter})
+            self._json(200, {"status": "ok", "latest": _counter, "latest_ts": _latest_ts})
             return
         if not self._auth_ok():
             self._json(401, {"error": "unauthorized"})
@@ -203,6 +237,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    _restore_state()
+    if not OWNER_OPEN_ID:
+        log("WARNING: OWNER_OPEN_ID is empty - messages from ANYONE who finds the bot will be accepted. Set it in .env.")
     httpd = ThreadingHTTPServer((BIND, PORT), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     log("http api on %s:%d" % (BIND, PORT))

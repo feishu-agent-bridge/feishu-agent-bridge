@@ -42,6 +42,9 @@
 
 ## 第二步：飞书后台配置（五件事缺一不可）
 
+前置：飞书自建应用挂在企业/团队租户下。个人新号要先在飞书 App 里建一个团队
+（免费），再进开放平台，否则建不了应用。
+
 在 [飞书开放平台](https://open.feishu.cn/app) 创建企业自建应用后：
 
 1. 应用能力：添加「机器人」
@@ -59,9 +62,9 @@ SSH 登录服务器后：
 
 ```bash
 mkdir -p ~/feishu-bridge && cd ~/feishu-bridge
-# 把本仓库的 feishu_bridge.py、run.sh、.env.example 放进来
+# 把本仓库的 feishu_bridge.py、run.sh、.env.example、requirements.txt 放进来
 python3 -m venv venv
-./venv/bin/pip install lark-oapi
+./venv/bin/pip install -r requirements.txt  # Python 3.10+，实测 Ubuntu 24.04 / Python 3.12
 cp .env.example .env
 chmod 600 .env
 ```
@@ -74,7 +77,7 @@ FEISHU_APP_SECRET=你的Secret
 BRIDGE_TOKEN=自己生成一串随机字符（openssl rand -hex 24）
 BRIDGE_PORT=30827
 BRIDGE_BIND=0.0.0.0
-OWNER_OPEN_ID=（可选，填了只认你本人）
+OWNER_OPEN_ID=（强烈建议填，填了只认你本人；留空任何人发的消息都会被收）
 ```
 
 启动（监督脚本保活，崩溃自动拉起）：
@@ -96,7 +99,10 @@ curl http://127.0.0.1:30827/health
 3. **重启整机**让端口映射生效（官方要求），重启后桥不会自启，
    重新执行第三步的启动命令
 
-验证：浏览器打开 `https://你的域名/health`，返回 `{"status":"ok","latest":0}` 即通。
+验证：浏览器打开 `https://你的域名/health`，返回 `{"status":"ok","latest":0,"latest_ts":0}` 即通。
+
+> 安全：**先配好 HTTPS 域名再对外使用，不要把裸 HTTP 端口暴露公网**——
+> 裸端口下 token 和消息内容都是明文。本地验证用 127.0.0.1 即可。
 
 > 桥前面有 Cloudflare，程序化请求可能被 1010 拦截，客户端带浏览器 User-Agent 可绕过。
 
@@ -106,7 +112,7 @@ curl http://127.0.0.1:30827/health
 
 | 接口 | 鉴权 | 说明 |
 |---|---|---|
-| `GET /health` | 无 | `{"status":"ok","latest":<最新消息编号>}` |
+| `GET /health` | 无 | `{"status":"ok","latest":<最新消息编号>,"latest_ts":<最新消息时间戳>}` |
 | `GET /inbox?after=<id>` | token | 取 id 大于 after 的消息 |
 | `POST /reply` | token | `{"message_id":"...","text":"..."}` 回复某条；或 `{"open_id":"...","text":"..."}` 主动发 |
 
@@ -131,7 +137,8 @@ Muse 用户：`SKILL.md` 是现成的操作手册，装上即可。
   会抛 TypeError 被吞掉，消息静默丢失。必须 `json.loads(lark.JSON.marshal(data))`。
 - 长连接日志级别 WARNING 时连接成功也不出声，排查时临时改 DEBUG，
   但 DEBUG 会把 wss 的 access_key/ticket 写进日志，查完改回。
-- 桥重启后消息编号从 1 重新计数，智能体侧判断新消息要结合时间戳。
+- 桥重启后编号从 inbox.jsonl 恢复续排；智能体侧判断新消息仍建议结合 latest_ts。
+- inbox.jsonl 超过 5 MiB（`INBOX_MAX_BYTES` 可调）自动轮转成 inbox.jsonl.1，只保留一份。
 - 沙盒无 systemd，整机停机/重启后桥不自启，需要重新拉起监督脚本。
 - 监督脚本启动时一次性导出 `.env`，改 `.env` 后必须重启监督进程本身，
   只杀桥进程新配置不生效。
@@ -143,4 +150,9 @@ Muse 用户：`SKILL.md` 是现成的操作手册，装上即可。
 - App Secret、桥 token 只放 `.env`（权限 600），永不进代码、日志、聊天和截图
 - 泄露过的 Secret/token 立即在飞书后台重置 / 重新生成
 - `/health` 只暴露消息编号，不暴露内容
-- `OWNER_OPEN_ID` 填上后只认主人，其他人消息忽略
+- `OWNER_OPEN_ID` **务必填**：填上后只认主人，其他人消息忽略；留空等于对所有人开放，启动日志会打警告
+- 不要裸暴露 HTTP 端口，先配 HTTPS 域名再对外（见第四步）
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
